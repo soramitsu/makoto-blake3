@@ -1,0 +1,17 @@
+/// BLAKE3 unkeyed hashing state. A full block remains pending until more input
+/// arrives so the final block can carry CHUNK_END and, at the root, ROOT.
+#[derive(Copy)]
+pub struct Stream {
+    cv: [u32; 8],
+    block: [u32; 16],
+    used: usize,
+    blocks: usize,
+    chunk: u64,
+    stack: [u32; 432],
+    depth: usize,
+}
+
+pub fn start() -> Stream;
+pub fn push(state: &mut Stream, byte: u8) -> bool;
+pub fn finish(state: &Stream) -> [u8; 32];
+pub fn hash(data: &[u8], used: usize) -> Option<[u8; 32]>;
