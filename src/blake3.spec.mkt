@@ -1,7 +1,9 @@
-/// BLAKE3 unkeyed hashing state. A full block remains pending until more input
+/// BLAKE3 streaming state. A full block remains pending until more input
 /// arrives so the final block can carry CHUNK_END and, at the root, ROOT.
 #[derive(Copy)]
 pub struct Stream {
+    key: [u32; 8],
+    flags: u32,
     cv: [u32; 8],
     block: [u32; 16],
     used: usize,
@@ -15,3 +17,8 @@ pub fn start() -> Stream;
 pub fn push(state: &mut Stream, byte: u8) -> bool;
 pub fn finish(state: &Stream) -> [u8; 32];
 pub fn hash(data: &[u8], used: usize) -> Option<[u8; 32]>;
+
+/// Start derive-key material hashing using the exact UTF-8 context bytes.
+pub fn start_derive(context: &[u8]) -> Stream;
+/// Write the extended output prefix into out. Does not consume the stream.
+pub fn finish_xof(state: &Stream, out: &mut [u8]);

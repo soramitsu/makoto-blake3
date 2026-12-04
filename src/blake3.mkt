@@ -26,7 +26,7 @@ fn mix(v: &mut [u32; 16], a: usize, b: usize, c: usize, d: usize, x: u32, y: u32
     v[b] = r(v[b] ^ v[c], 7);
 }
 
-fn compress(cv: [u32; 8], block: [u32; 16], counter: u64, length: usize, flags: u32) -> [u32; 8] {
+fn compress(cv: [u32; 8], block: [u32; 16], counter: u64, length: usize, flags: u32) -> [u32; 16] {
     let base = iv();
     let mut v = [
         cv[0],
@@ -88,12 +88,22 @@ fn compress(cv: [u32; 8], block: [u32; 16], counter: u64, length: usize, flags: 
         v[5] ^ v[13],
         v[6] ^ v[14],
         v[7] ^ v[15],
+        v[8] ^ cv[0],
+        v[9] ^ cv[1],
+        v[10] ^ cv[2],
+        v[11] ^ cv[3],
+        v[12] ^ cv[4],
+        v[13] ^ cv[5],
+        v[14] ^ cv[6],
+        v[15] ^ cv[7],
     ]
 }
 
-pub fn start() -> Stream {
+fn start_mode(key: [u32; 8], flags: u32) -> Stream {
     Stream {
-        cv: iv(),
+        key: key,
+        flags: flags,
+        cv: key,
         block: [0u32; 16],
         used: 0,
         blocks: 0,
@@ -103,12 +113,36 @@ pub fn start() -> Stream {
     }
 }
 
-fn chunk_cv(s: &Stream, flags: u32) -> [u32; 8] {
-    let first: u32 = if s.blocks == 0 { 1 } else { 0 };
-    compress(s.cv, s.block, s.chunk, s.used, first | flags)
+pub fn start() -> Stream {
+    start_mode(iv(), 0)
 }
 
-fn parent(left: [u32; 8], right: [u32; 8], flags: u32) -> [u32; 8] {
+#[derive(Copy)]
+struct Output {
+    cv: [u32; 8],
+    block: [u32; 16],
+    length: usize,
+    flags: u32,
+    counter: u64,
+}
+
+fn chaining(o: &Output) -> [u32; 8] {
+    let w = compress(o.cv, o.block, o.counter, o.length, o.flags);
+    [w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7]]
+}
+
+fn chunk_output(s: &Stream, flags: u32) -> Output {
+    let first: u32 = if s.blocks == 0 { 1 } else { 0 };
+    Output {
+        cv: s.cv,
+        block: s.block,
+        length: s.used,
+        counter: s.chunk,
+        flags: s.flags | first | flags,
+    }
+}
+
+fn parent(s: &Stream, left: [u32; 8], right: [u32; 8]) -> Output {
     let block = [
         left[0],
         left[1],
@@ -127,7 +161,7 @@ fn parent(left: [u32; 8], right: [u32; 8], flags: u32) -> [u32; 8] {
         right[6],
         right[7],
     ];
-    compress(iv(), block, 0, 64, 4 | flags)
+    Output { cv: s.key, block: block, length: 64, counter: 0, flags: s.flags | 4 }
 }
 
 fn stack_cv(s: &Stream, index: usize) -> [u32; 8] {
@@ -150,14 +184,16 @@ pub fn push(state: &mut Stream, byte: u8) -> bool {
             if state.chunk == (1u64 << 54) - 1 {
                 return false;
             }
-            let mut cv = chunk_cv(&state, 2);
+            let leaf = chunk_output(&state, 2);
+            let mut cv = chaining(&leaf);
             state.chunk += 1;
             let mut n = state.chunk;
             while n & 1 == 0
                 decreases n
             {
                 state.depth -= 1;
-                cv = parent(stack_cv(&state, state.depth), cv, 0);
+                let branch = parent(&state, stack_cv(&state, state.depth), cv);
+                cv = chaining(&branch);
                 n = n >> 1;
             }
             let at = state.depth * 8;
@@ -169,10 +205,11 @@ pub fn push(state: &mut Stream, byte: u8) -> bool {
                 i += 1;
             }
             state.depth += 1;
-            state.cv = iv();
+            state.cv = state.key;
             state.blocks = 0;
         } else {
-            state.cv = chunk_cv(&state, 0);
+            let block = chunk_output(&state, 0);
+            state.cv = chaining(&block);
             state.blocks += 1;
         }
         state.used = 0;
@@ -185,26 +222,55 @@ pub fn push(state: &mut Stream, byte: u8) -> bool {
     true
 }
 
-pub fn finish(state: &Stream) -> [u8; 32] {
+fn root(state: &Stream) -> Output {
     let mut i = state.depth;
-    let root: u32 = if i == 0 { 8 } else { 0 };
-    let mut cv = chunk_cv(&state, 2 | root);
+    let mut node = chunk_output(&state, 2);
     while i > 0
         decreases i
     {
         i -= 1;
-        let flags: u32 = if i == 0 { 8 } else { 0 };
-        cv = parent(stack_cv(&state, i), cv, flags);
+        node = parent(&state, stack_cv(&state, i), chaining(&node));
     }
-    let mut out = [0u8; 32];
-    let mut k: usize = 0;
-    while k < 32
-        decreases 32 - k
+    node
+}
+
+pub fn finish_xof(state: &Stream, out: &mut [u8]) {
+    let node = root(&state);
+    let mut at: usize = 0;
+    while at < out.len()
+        decreases out.len() - at
     {
-        out[k] = ((cv[k / 4] >> (((k % 4) * 8) as u32)) & 255) as u8;
-        k += 1;
+        let w = compress(node.cv, node.block, (at / 64) as u64, node.length, node.flags | 8);
+        let mut i: usize = 0;
+        while i < 64 && at < out.len()
+            decreases 64 - i
+        {
+            out[at] = ((w[i / 4] >> (((i % 4) * 8) as u32)) & 255) as u8;
+            at += 1;
+            i += 1;
+        }
     }
+}
+
+pub fn finish(state: &Stream) -> [u8; 32] {
+    let mut out = [0u8; 32];
+    finish_xof(&state, &mut out);
     out
+}
+
+pub fn start_derive(context: &[u8]) -> Stream {
+    let mut s = start_mode(iv(), 32);
+    let mut i: usize = 0;
+    while i < context.len()
+        decreases context.len() - i
+    {
+        let ok = push(&mut s, context[i]);
+        assert ok;
+        i += 1;
+    }
+    let o = root(&s);
+    let w = compress(o.cv, o.block, 0, o.length, o.flags | 8);
+    start_mode([w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7]], 64)
 }
 
 pub fn hash(data: &[u8], used: usize) -> Option<[u8; 32]> {
@@ -633,4 +699,98 @@ fn rust_prefixes() {
         ]);
     let got8194 = hash(&data, 8194);
     assert got8194 == None;
+}
+
+#[test]
+fn rust_derive_key_and_extended_output_for_empty_and_tree_inputs() {
+    let context = b"iroha 2026-09-30 world-state lthash16 element v1";
+    let mut state = start_derive(&context);
+    let mut out = [0u8; 2048];
+    finish_xof(&state, &mut out);
+    let empty = hash(&out, out.len());
+    assert empty
+        == Some([
+            240,
+            194,
+            246,
+            28,
+            18,
+            139,
+            19,
+            24,
+            9,
+            76,
+            207,
+            233,
+            211,
+            211,
+            173,
+            62,
+            223,
+            6,
+            220,
+            151,
+            199,
+            204,
+            237,
+            76,
+            175,
+            44,
+            44,
+            109,
+            122,
+            242,
+            224,
+            179,
+        ]);
+    let mut i: usize = 0;
+    while i < 3073
+        decreases 3073 - i
+    {
+        let ok = push(&mut state, (i % 251) as u8);
+        assert ok;
+        i += 1;
+    }
+    finish_xof(&state, &mut out);
+    let tree = hash(&out, out.len());
+    assert tree
+        == Some([
+            32,
+            56,
+            94,
+            57,
+            66,
+            61,
+            4,
+            250,
+            43,
+            235,
+            112,
+            152,
+            94,
+            100,
+            62,
+            69,
+            164,
+            83,
+            195,
+            41,
+            189,
+            229,
+            188,
+            213,
+            214,
+            94,
+            224,
+            133,
+            249,
+            26,
+            60,
+            39,
+        ]);
+    let mut prefix = [0u8; 67];
+    finish_xof(&state, &mut prefix);
+    assert prefix[63] == out[63] && prefix[64] == out[64] && prefix[66] == out[66];
+    let mut empty_out = [0u8; 0];
+    finish_xof(&state, &mut empty_out);
 }
