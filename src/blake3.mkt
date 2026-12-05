@@ -273,21 +273,217 @@ pub fn start_derive(context: &[u8]) -> Stream {
     start_mode([w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7]], 64)
 }
 
+/// Read one little-endian message block. Missing tail bytes are zero.
+fn words_at(data: &[u8], at: usize, length: usize) -> [u32; 16] {
+    let mut words = [0u32; 16];
+    let mut i: usize = 0;
+    while length - i >= 4
+        decreases length - i
+    {
+        let n = at + i;
+        words[i / 4] = (data[n] as u32)
+            | ((data[n + 1] as u32) << 8)
+            | ((data[n + 2] as u32) << 16)
+            | ((data[n + 3] as u32) << 24);
+        i += 4;
+    }
+    while i < length
+        decreases length - i
+    {
+        words[i / 4] |= (data[at + i] as u32) <<% ((i % 4 * 8) as u32);
+        i += 1;
+    }
+    words
+}
+
+fn unkeyed_chunks(data: &[u8], first: usize, count: usize, out: &mut [u32; 2048]) -> bool {
+    if count > 256 || first > data.len() / 1024 || count > data.len() / 1024 - first {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < count
+        decreases count - i
+    {
+        let number = first + i;
+        let mut cv = iv();
+        let mut b: usize = 0;
+        while b < 16
+            decreases 16 - b
+        {
+            let flags: u32 = if b == 0 { 1 } else if b == 15 { 2 } else { 0 };
+            let words = words_at(&data, number * 1024 + b * 64, 64);
+            let w = compress(cv, words, number as u64, 64, flags);
+            cv = [w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7]];
+            b += 1;
+        }
+        let mut j: usize = 0;
+        while j < 8
+            decreases 8 - j
+        {
+            out[i * 8 + j] = cv[j];
+            j += 1;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// Add complete leaf chains in order. The rightmost chunk stays pending for the root flag.
+fn add_chunks(state: &mut Stream, data: &[u8], count: usize, keep_last: bool) -> [u32; 8] {
+    let mut leaves = [0u32; 2048];
+    let mut first: usize = 0;
+    while first < count
+        decreases count - first
+    {
+        let n = if count - first > 256 { 256 } else { count - first };
+        let ok = unkeyed_chunks(&data, first, n, &mut leaves);
+        assert ok;
+        let mut i: usize = 0;
+        while i < n
+            decreases n - i
+        {
+            let mut cv = [0u32; 8];
+            let mut j: usize = 0;
+            while j < 8
+                decreases 8 - j
+            {
+                cv[j] = leaves[i * 8 + j];
+                j += 1;
+            }
+            if keep_last && first + i == count - 1 {
+                return cv;
+            }
+            state.chunk += 1;
+            let mut carry = state.chunk;
+            while carry & 1 == 0
+                decreases carry
+            {
+                state.depth -= 1;
+                let node = parent(&state, stack_cv(&state, state.depth), cv);
+                cv = chaining(&node);
+                carry = carry >> 1;
+            }
+            j = 0;
+            while j < 8
+                decreases 8 - j
+            {
+                state.stack[state.depth * 8 + j] = cv[j];
+                j += 1;
+            }
+            state.depth += 1;
+            i += 1;
+        }
+        first += n;
+    }
+    [0u32; 8]
+}
+
+fn root_bytes(words: &[u32; 16]) -> [u8; 32] {
+    let mut out = [0u8; 32];
+    let mut i: usize = 0;
+    while i < 32
+        decreases 32 - i
+    {
+        out[i] = (words[i / 4] >> ((i % 4 * 8) as u32)) as% u8;
+        i += 1;
+    }
+    out
+}
+
+/// Compress one run of complete, independent leaves and fold its root without a stream context.
+fn batch_root(data: &[u8], count: usize) -> [u8; 32] {
+    let mut leaves = [0u32; 2048];
+    let ok = unkeyed_chunks(&data, 0, count, &mut leaves);
+    assert ok;
+    let mut width = count;
+    while width > 1
+        decreases width
+    {
+        let mut i: usize = 0;
+        while i < width / 2
+            decreases width / 2 - i
+        {
+            let mut block = [0u32; 16];
+            let mut j: usize = 0;
+            while j < 16
+                decreases 16 - j
+            {
+                block[j] = leaves[16 * i + j];
+                j += 1;
+            }
+            let flags: u32 = if width == 2 { 12 } else { 4 };
+            let words = compress(iv(), block, 0, 64, flags);
+            if width == 2 {
+                return root_bytes(&words);
+            }
+            j = 0;
+            while j < 8
+                decreases 8 - j
+            {
+                leaves[8 * i + j] = words[j];
+                j += 1;
+            }
+            i += 1;
+        }
+        if width % 2 != 0 {
+            let mut j: usize = 0;
+            while j < 8
+                decreases 8 - j
+            {
+                leaves[8 * i + j] = leaves[16 * i + j];
+                j += 1;
+            }
+        }
+        width = (width + 1) / 2;
+    }
+    [0u8; 32]
+}
+
 pub fn hash(data: &[u8], used: usize) -> Option<[u8; 32]> {
     if used > data.len() {
         return None;
     }
-    let mut s = start();
-    let mut i: usize = 0;
-    while i < used
-        decreases used - i
-    {
-        let ok = push(&mut s, data[i]);
-        if !ok {
-            return None;
-        }
-        i += 1;
+    if used <= 64 {
+        let block = words_at(&data, 0, used);
+        let words = compress(iv(), block, 0, used, 11);
+        return Some(root_bytes(&words));
     }
+    if used >= 2048 && used <= 262144 && used % 1024 == 0 {
+        return Some(batch_root(&data, used / 1024));
+    }
+    let mut s = start();
+    if used > 1024 && used % 1024 == 0 {
+        let mut cv = add_chunks(&mut s, &data, used / 1024, true);
+        let mut depth = s.depth;
+        while depth > 0
+            decreases depth
+        {
+            depth -= 1;
+            let node = parent(&s, stack_cv(&s, depth), cv);
+            if depth == 0 {
+                let words = compress(node.cv, node.block, 0, 64, 12);
+                return Some(root_bytes(&words));
+            }
+            cv = chaining(&node);
+        }
+    }
+    let complete = (used - 1) / 1024;
+    if complete > 0 {
+        let added = add_chunks(&mut s, &data, complete, false);
+    }
+    let mut at = complete * 1024;
+    while used - at > 64
+        decreases used - at
+    {
+        s.block = words_at(&data, at, 64);
+        s.used = 64;
+        let node = chunk_output(&s, 0);
+        s.cv = chaining(&node);
+        s.blocks += 1;
+        at += 64;
+    }
+    s.used = used - at;
+    s.block = words_at(&data, at, s.used);
     Some(finish(&s))
 }
 
