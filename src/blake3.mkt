@@ -328,73 +328,9 @@ fn unkeyed_chunks(data: &[u8], first: usize, count: usize, out: &mut [u32; 2048]
     true
 }
 
-/// Add complete leaf chains in order. The rightmost chunk stays pending for the root flag.
-fn add_chunks(state: &mut Stream, data: &[u8], count: usize, keep_last: bool) -> [u32; 8] {
-    let mut leaves = [0u32; 2048];
-    let mut first: usize = 0;
-    while first < count
-        decreases count - first
-    {
-        let n = if count - first > 256 { 256 } else { count - first };
-        let ok = unkeyed_chunks(&data, first, n, &mut leaves);
-        assert ok;
-        let mut i: usize = 0;
-        while i < n
-            decreases n - i
-        {
-            let mut cv = [0u32; 8];
-            let mut j: usize = 0;
-            while j < 8
-                decreases 8 - j
-            {
-                cv[j] = leaves[i * 8 + j];
-                j += 1;
-            }
-            if keep_last && first + i == count - 1 {
-                return cv;
-            }
-            state.chunk += 1;
-            let mut carry = state.chunk;
-            while carry & 1 == 0
-                decreases carry
-            {
-                state.depth -= 1;
-                let node = parent(&state, stack_cv(&state, state.depth), cv);
-                cv = chaining(&node);
-                carry = carry >> 1;
-            }
-            j = 0;
-            while j < 8
-                decreases 8 - j
-            {
-                state.stack[state.depth * 8 + j] = cv[j];
-                j += 1;
-            }
-            state.depth += 1;
-            i += 1;
-        }
-        first += n;
-    }
-    [0u32; 8]
-}
-
-fn root_bytes(words: &[u32; 16]) -> [u8; 32] {
-    let mut out = [0u8; 32];
-    let mut i: usize = 0;
-    while i < 32
-        decreases 32 - i
-    {
-        out[i] = (words[i / 4] >> ((i % 4 * 8) as u32)) as% u8;
-        i += 1;
-    }
-    out
-}
-
-/// Compress one run of complete, independent leaves and fold its root without a stream context.
-fn batch_root(data: &[u8], count: usize) -> [u8; 32] {
-    let mut leaves = [0u32; 2048];
-    let ok = unkeyed_chunks(&data, 0, count, &mut leaves);
-    assert ok;
+/// Fold complete leaf or subtree chains left to right. The final pair
+/// receives ROOT only when this reduction produces the digest.
+fn reduce_roots(leaves: &mut [u32; 2048], count: usize, last_flags: u32) -> [u32; 16] {
     let mut width = count;
     while width > 1
         decreases width
@@ -411,10 +347,10 @@ fn batch_root(data: &[u8], count: usize) -> [u8; 32] {
                 block[j] = leaves[16 * i + j];
                 j += 1;
             }
-            let flags: u32 = if width == 2 { 12 } else { 4 };
+            let flags: u32 = if width == 2 { last_flags } else { 4 };
             let words = compress(iv(), block, 0, 64, flags);
             if width == 2 {
-                return root_bytes(&words);
+                return words;
             }
             j = 0;
             while j < 8
@@ -436,7 +372,116 @@ fn batch_root(data: &[u8], count: usize) -> [u8; 32] {
         }
         width = (width + 1) / 2;
     }
-    [0u8; 32]
+    [0u32; 16]
+}
+
+/// Return one parent CV per aligned 256 KiB subtree. The starting
+/// subtree index determines the absolute counter of every leaf.
+fn subtree_roots(data: &[u8], first: usize, count: usize, out: &mut [u32; 2048]) -> bool {
+    if count > 256 || first > data.len() / 262144 || count > data.len() / 262144 - first {
+        return false;
+    }
+    let mut leaves = [0u32; 2048];
+    let mut i: usize = 0;
+    while i < count
+        decreases count - i
+    {
+        let ok = unkeyed_chunks(&data, (first + i) * 256, 256, &mut leaves);
+        assert ok;
+        let cv = reduce_roots(&mut leaves, 256, 4);
+        let mut j: usize = 0;
+        while j < 8
+            decreases 8 - j
+        {
+            out[i * 8 + j] = cv[j];
+            j += 1;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// Add complete leaf chains in order. The rightmost chunk stays pending for the root flag.
+fn add_chunks(state: &mut Stream, data: &[u8], count: usize, keep_last: bool) -> [u32; 8] {
+    let mut leaves = [0u32; 2048];
+    let mut first: usize = 0;
+    while first < count
+        decreases count - first
+    {
+        let groups = (count - first) / 256;
+        let step: usize = if groups > 0 { 256 } else { 1 };
+        let available = (count - first) / step;
+        let n = if available > 256 { 256 } else { available };
+        let ok = if step == 256 {
+            subtree_roots(&data, first / 256, n, &mut leaves)
+        } else {
+            unkeyed_chunks(&data, first, n, &mut leaves)
+        };
+        assert ok;
+        let mut i: usize = 0;
+        while i < n
+            decreases n - i
+        {
+            let mut cv = [0u32; 8];
+            let mut j: usize = 0;
+            while j < 8
+                decreases 8 - j
+            {
+                cv[j] = leaves[i * 8 + j];
+                j += 1;
+            }
+            if keep_last && count - first == (i + 1) * step {
+                return cv;
+            }
+            state.chunk += step as u64;
+            let mut carry = state.chunk / (step as u64);
+            while carry & 1 == 0
+                decreases carry
+            {
+                state.depth -= 1;
+                let node = parent(&state, stack_cv(&state, state.depth), cv);
+                cv = chaining(&node);
+                carry = carry >> 1;
+            }
+            j = 0;
+            while j < 8
+                decreases 8 - j
+            {
+                state.stack[state.depth * 8 + j] = cv[j];
+                j += 1;
+            }
+            state.depth += 1;
+            i += 1;
+        }
+        first += n * step;
+    }
+    [0u32; 8]
+}
+
+fn root_bytes(words: &[u32; 16]) -> [u8; 32] {
+    let mut out = [0u8; 32];
+    let mut i: usize = 0;
+    while i < 32
+        decreases 32 - i
+    {
+        out[i] = (words[i / 4] >> ((i % 4 * 8) as u32)) as% u8;
+        i += 1;
+    }
+    out
+}
+
+fn short_root(data: &[u8], used: usize) -> [u8; 32] {
+    let block = words_at(&data, 0, used);
+    let words = compress(iv(), block, 0, used, 11);
+    root_bytes(&words)
+}
+
+/// The final parent is the root of the complete digest.
+fn batch_words(data: &[u8], count: usize) -> [u32; 16] {
+    let mut leaves = [0u32; 2048];
+    let ok = unkeyed_chunks(&data, 0, count, &mut leaves);
+    assert ok;
+    reduce_roots(&mut leaves, count, 12)
 }
 
 pub fn hash(data: &[u8], used: usize) -> Option<[u8; 32]> {
@@ -444,12 +489,11 @@ pub fn hash(data: &[u8], used: usize) -> Option<[u8; 32]> {
         return None;
     }
     if used <= 64 {
-        let block = words_at(&data, 0, used);
-        let words = compress(iv(), block, 0, used, 11);
-        return Some(root_bytes(&words));
+        return Some(short_root(&data, used));
     }
     if used >= 2048 && used <= 262144 && used % 1024 == 0 {
-        return Some(batch_root(&data, used / 1024));
+        let words = batch_words(&data, used / 1024);
+        return Some(root_bytes(&words));
     }
     let mut s = start();
     if used > 1024 && used % 1024 == 0 {

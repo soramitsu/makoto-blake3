@@ -18,7 +18,9 @@ pub fn push(state: &mut Stream, byte: u8) -> bool;
 pub fn finish(state: &Stream) -> [u8; 32];
 /// Hash the leading used bytes, returning None for an oversized prefix.
 /// Complete leaves use their absolute chunk numbers. A parent joins its left
-/// and right chaining values in that order. Only the final output gets ROOT.
+/// and right chaining values in that order. An aligned 256-leaf subtree
+/// contributes one level-eight chaining value; an odd final child carries
+/// unchanged to the next level. Only the final output gets ROOT.
 pub fn hash(data: &[u8], used: usize) -> Option<[u8; 32]>
     ensures used > data.len() ==> result == None;
 

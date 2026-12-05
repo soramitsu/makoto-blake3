@@ -1,5 +1,19 @@
-//! Print unkeyed and derive-key XOF reference values for the Makoto tests.
+//! Print unkeyed and derive-key XOF vectors, or compare requested prefix lengths.
 fn main() {
+    let mut args = std::env::args().skip(1);
+    if args.next().as_deref() == Some("--prefixes") {
+        let capacity: usize = args.next().expect("capacity").parse().unwrap();
+        let data: Vec<u8> = (0..capacity)
+            .map(|i| (i / 1024 * 29 + i * 17 + 5) as u8)
+            .collect();
+        for length in args {
+            match data.get(..length.parse::<usize>().unwrap()) {
+                Some(bytes) => println!("{}", blake3::hash(bytes).to_hex()),
+                None => println!("rejected"),
+            }
+        }
+        return;
+    }
     let data: Vec<u8> = (0..8193).map(|i| (i % 251) as u8).collect();
     for n in [
         0, 1, 63, 64, 65, 1023, 1024, 1025, 2048, 3073, 4096, 5120, 8193,
