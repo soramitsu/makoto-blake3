@@ -1,0 +1,49 @@
+lemma sizes(n: int, width: int)
+    requires n >= 0 && width >= 0 && n < subtree_capacity(width)
+    ensures 0 <= ones(n) <= width
+    decreases width
+{
+    if width == 0 {
+        assert n == 0;
+    } else if n > 0 {
+        assert subtree_capacity(width) == 2 * subtree_capacity(width - 1);
+        sizes(n / 2, width - 1);
+        assert ones(n) == ones(n / 2) + n % 2;
+    }
+}
+
+lemma lower(n: int)
+    requires n >= 0
+    ensures ones(n) >= 0
+    decreases n
+{
+    if n > 0 {
+        lower(n / 2);
+        assert ones(n) == ones(n / 2) + n % 2;
+    }
+}
+
+lemma even(n: int)
+    requires n > 0 && n % 2 == 0
+    ensures ones(n - 1) == ones(n / 2 - 1) + 1 && ones(n - 1) > 0
+    ensures ones(n) == ones(n / 2)
+{
+    assert n >= 2;
+    lower(n / 2 - 1);
+    assert (n - 1) / 2 == n / 2 - 1;
+    assert (n - 1) % 2 == 1;
+    assert ones(n - 1) == ones((n - 1) / 2) + (n - 1) % 2;
+}
+
+lemma odd(n: int)
+    requires n > 0 && n % 2 != 0
+    ensures ones(n) == ones(n - 1) + 1
+{
+    assert n % 2 == 1;
+    assert ones(n) == ones(n / 2) + n % 2;
+    if n > 1 {
+        assert (n - 1) / 2 == n / 2;
+        assert (n - 1) % 2 == 0;
+        assert ones(n - 1) == ones((n - 1) / 2) + (n - 1) % 2;
+    }
+}

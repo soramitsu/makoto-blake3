@@ -1,34 +1,55 @@
-fn iv() -> [u32; 8] {
-    [
-        0x6a09e667u32,
-        0xbb67ae85u32,
-        0x3c6ef372u32,
-        0xa54ff53au32,
-        0x510e527fu32,
-        0x9b05688cu32,
-        0x1f83d9abu32,
-        0x5be0cd19u32,
-    ]
-}
-
-fn r(x: u32, n: u32) -> u32 {
+fn r(x: u32, n: u32) -> u32
+    requires 0 < n < 32
+    ensures result == rotate(x, n)
+{
     (x >> n) | (x <<% (32 - n))
 }
 
-fn mix(v: &mut [u32; 16], a: usize, b: usize, c: usize, d: usize, x: u32, y: u32) {
-    v[a] = v[a] +% v[b] +% x;
-    v[d] = r(v[d] ^ v[a], 16);
-    v[c] = v[c] +% v[d];
-    v[b] = r(v[b] ^ v[c], 12);
-    v[a] = v[a] +% v[b] +% y;
-    v[d] = r(v[d] ^ v[a], 8);
-    v[c] = v[c] +% v[d];
-    v[b] = r(v[b] ^ v[c], 7);
+fn permute(initial: [u32; 16], m: &[u32; 16]) -> [u32; 16]
+    ensures result == mixes(initial, m, 56)
+{
+    let mut v = initial;
+    let schedule = SCHEDULE;
+    let mut i: usize = 0;
+    while i < 56
+        invariant i <= 56
+        invariant v == mixes(initial, m, i as int)
+        decreases 56 - i
+    {
+        let step = (i / 4) % 2;
+        let ai = i % 4;
+        let bi = 4 + (ai + step) % 4;
+        let ci = 8 + (ai + 2 * step) % 4;
+        let di = 12 + (ai + 3 * step) % 4;
+        let p = i * 2;
+        let x = m[schedule[p] as usize];
+        let y = m[schedule[p + 1] as usize];
+        let mut a = v[ai];
+        let mut b = v[bi];
+        let mut c = v[ci];
+        let mut d = v[di];
+        a = a +% b +% x;
+        d = r(d ^ a, 16);
+        c = c +% d;
+        b = r(b ^ c, 12);
+        a = a +% b +% y;
+        d = r(d ^ a, 8);
+        c = c +% d;
+        b = r(b ^ c, 7);
+        v[ai] = a;
+        v[bi] = b;
+        v[ci] = c;
+        v[di] = d;
+        i += 1;
+    }
+    v
 }
 
-fn compress(cv: [u32; 8], block: [u32; 16], counter: u64, length: usize, flags: u32) -> [u32; 16] {
-    let base = iv();
-    let mut v = [
+fn initialize(cv: [u32; 8], counter: u64, length: usize, flags: u32) -> [u32; 16]
+    ensures result == seeded(cv, counter, length, flags)
+{
+    let base = IV;
+    [
         cv[0],
         cv[1],
         cv[2],
@@ -43,42 +64,16 @@ fn compress(cv: [u32; 8], block: [u32; 16], counter: u64, length: usize, flags: 
         base[3],
         (counter & 0xffffffff) as u32,
         (counter >> 32) as u32,
-        length as u32,
+        (length & 0xffffffff) as u32,
         flags,
-    ];
-    let mut m = block;
-    let mut round: usize = 0;
-    while round < 7
-        decreases 7 - round
-    {
-        mix(&mut v, 0, 4, 8, 12, m[0], m[1]);
-        mix(&mut v, 1, 5, 9, 13, m[2], m[3]);
-        mix(&mut v, 2, 6, 10, 14, m[4], m[5]);
-        mix(&mut v, 3, 7, 11, 15, m[6], m[7]);
-        mix(&mut v, 0, 5, 10, 15, m[8], m[9]);
-        mix(&mut v, 1, 6, 11, 12, m[10], m[11]);
-        mix(&mut v, 2, 7, 8, 13, m[12], m[13]);
-        mix(&mut v, 3, 4, 9, 14, m[14], m[15]);
-        m = [
-            m[2],
-            m[6],
-            m[3],
-            m[10],
-            m[7],
-            m[0],
-            m[4],
-            m[13],
-            m[1],
-            m[11],
-            m[12],
-            m[5],
-            m[9],
-            m[14],
-            m[15],
-            m[8],
-        ];
-        round += 1;
-    }
+    ]
+}
+
+fn compress(cv: [u32; 8], block: [u32; 16], counter: u64, length: usize, flags: u32) -> [u32; 16]
+    ensures result == compressed(cv, block, counter, length, flags)
+{
+    let seed = initialize(cv, counter, length, flags);
+    let v = permute(seed, &block);
     [
         v[0] ^ v[8],
         v[1] ^ v[9],
@@ -99,7 +94,11 @@ fn compress(cv: [u32; 8], block: [u32; 16], counter: u64, length: usize, flags: 
     ]
 }
 
-fn start_mode(key: [u32; 8], flags: u32) -> Stream {
+fn start_mode(key: [u32; 8], flags: u32) -> Stream
+    ensures result.used == 0 && result.blocks == 0 && result.chunk == 0 && result.depth == 0
+    ensures result.key == key && result.cv == key && result.flags == flags
+    ensures result.block == [0u32; 16] && result.stack == [0u32; 432]
+{
     Stream {
         key: key,
         flags: flags,
@@ -114,24 +113,19 @@ fn start_mode(key: [u32; 8], flags: u32) -> Stream {
 }
 
 pub fn start() -> Stream {
-    start_mode(iv(), 0)
+    start_mode(IV, 0)
 }
 
-#[derive(Copy)]
-struct Output {
-    cv: [u32; 8],
-    block: [u32; 16],
-    length: usize,
-    flags: u32,
-    counter: u64,
-}
-
-fn chaining(o: &Output) -> [u32; 8] {
+fn chaining(o: &Output) -> [u32; 8]
+    ensures result == chaining_value(o)
+{
     let w = compress(o.cv, o.block, o.counter, o.length, o.flags);
     [w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7]]
 }
 
-fn chunk_output(s: &Stream, flags: u32) -> Output {
+fn chunk_output(s: &Stream, flags: u32) -> Output
+    ensures result == leaf_output(s, flags)
+{
     let first: u32 = if s.blocks == 0 { 1 } else { 0 };
     Output {
         cv: s.cv,
@@ -142,7 +136,9 @@ fn chunk_output(s: &Stream, flags: u32) -> Output {
     }
 }
 
-fn parent(s: &Stream, left: [u32; 8], right: [u32; 8]) -> Output {
+fn parent(s: &Stream, left: [u32; 8], right: [u32; 8]) -> Output
+    ensures result == branch_output(s, left, right)
+{
     let block = [
         left[0],
         left[1],
@@ -164,7 +160,10 @@ fn parent(s: &Stream, left: [u32; 8], right: [u32; 8]) -> Output {
     Output { cv: s.key, block: block, length: 64, counter: 0, flags: s.flags | 4 }
 }
 
-fn stack_cv(s: &Stream, index: usize) -> [u32; 8] {
+fn stack_cv(s: &Stream, index: usize) -> [u32; 8]
+    requires index < 54
+    ensures result == stacked(s, index as int)
+{
     let at = index * 8;
     [
         s.stack[at],
@@ -178,35 +177,72 @@ fn stack_cv(s: &Stream, index: usize) -> [u32; 8] {
     ]
 }
 
+// Compute all parent nodes before committing the new chunk, so invalid
+// stack bounds and counter exhaustion leave every byte unchanged.
+fn advance(state: &mut Stream) -> bool
+    requires state.used == 64 && state.blocks == 15 && state.chunk <= 18014398509481983 && state.depth <= 54
+    ensures !result ==> state == old(state)
+    ensures result ==> state.chunk == old(state).chunk + 1
+    ensures old(state).chunk < 18014398509481983 && old(state).depth == ones(old(state).chunk as int) ==> result && state.depth == ones(state.chunk as int)
+    ensures result ==> state.chunk <= 18014398509481983 && state.depth <= 54 && state.blocks == 0
+{
+    if state.chunk == 18014398509481983 {
+        return false;
+    }
+    let leaf = chunk_output(&state, 2);
+    let mut cv = chaining(&leaf);
+    let next = state.chunk + 1;
+    proof {
+        assert subtree_capacity(54) == 18014398509481984;
+        sizes(next as int, 54);
+    }
+    let mut n = next;
+    let mut depth = state.depth;
+    while n % 2 == 0
+        invariant n > 0
+        invariant ones(n as int) == ones(next as int)
+        invariant old(state).depth == ones(old(state).chunk as int) ==> depth == ones(n as int - 1)
+        invariant depth <= 54
+        decreases depth
+    {
+        proof { even(n as int); }
+        if depth == 0 {
+            return false;
+        }
+        depth -= 1;
+        let branch = parent(&state, stack_cv(&state, depth), cv);
+        cv = chaining(&branch);
+        n = n / 2;
+    }
+    proof { odd(n as int); }
+    if depth >= 54 {
+        return false;
+    }
+    let at = depth * 8;
+    let mut i: usize = 0;
+    while i < 8
+        decreases 8 - i
+    {
+        state.stack[at + i] = cv[i];
+        i += 1;
+    }
+    state.depth = depth + 1;
+    state.chunk = next;
+    state.cv = state.key;
+    state.blocks = 0;
+    true
+}
+
 pub fn push(state: &mut Stream, byte: u8) -> bool {
+    if state.used > 64 || state.blocks > 15 || state.chunk > 18014398509481983 || state.depth > 54 {
+        return false;
+    }
     if state.used == 64 {
         if state.blocks == 15 {
-            if state.chunk == (1u64 << 54) - 1 {
+            let ok = advance(&mut state);
+            if !ok {
                 return false;
             }
-            let leaf = chunk_output(&state, 2);
-            let mut cv = chaining(&leaf);
-            state.chunk += 1;
-            let mut n = state.chunk;
-            while n & 1 == 0
-                decreases n
-            {
-                state.depth -= 1;
-                let branch = parent(&state, stack_cv(&state, state.depth), cv);
-                cv = chaining(&branch);
-                n = n >> 1;
-            }
-            let at = state.depth * 8;
-            let mut i: usize = 0;
-            while i < 8
-                decreases 8 - i
-            {
-                state.stack[at + i] = cv[i];
-                i += 1;
-            }
-            state.depth += 1;
-            state.cv = state.key;
-            state.blocks = 0;
         } else {
             let block = chunk_output(&state, 0);
             state.cv = chaining(&block);
@@ -222,46 +258,133 @@ pub fn push(state: &mut Stream, byte: u8) -> bool {
     true
 }
 
-fn root(state: &Stream) -> Output {
-    let mut i = state.depth;
-    let mut node = chunk_output(&state, 2);
-    while i > 0
-        decreases i
+fn fold_stack(state: &Stream, depth: usize) -> [u32; 8]
+    requires 1 <= depth <= 54
+    ensures result == ancestors(state, depth as int, depth as int - 1)
+{
+    let leaf = chunk_output(&state, 2);
+    let mut cv = chaining(&leaf);
+    let mut n: usize = 0;
+    while n < depth - 1
+        invariant n < depth
+        invariant cv == ancestors(state, depth as int, n as int)
+        decreases depth - n
     {
-        i -= 1;
-        node = parent(&state, stack_cv(&state, i), chaining(&node));
+        n += 1;
+        let branch = parent(&state, stack_cv(&state, depth - n), cv);
+        cv = chaining(&branch);
     }
-    node
+    cv
+}
+
+fn root_from(state: &Stream, child: [u32; 8]) -> Output
+    ensures result == root_node(state, child)
+{
+    if state.depth == 0 {
+        return chunk_output(&state, 2);
+    }
+    parent(&state, stack_cv(&state, 0), child)
+}
+
+fn root(state: &Stream) -> Output
+    ensures result == root_node(state, right_child(state))
+{
+    let depth = if state.depth <= 54 { state.depth } else { 54usize };
+    let child = if depth == 0 { state.cv } else { fold_stack(&state, depth) };
+    root_from(&state, child)
+}
+
+fn output_block(node: &Output, counter: u64) -> [u32; 16]
+    ensures result == output_words(node, counter)
+{
+    compress(node.cv, node.block, counter, node.length, node.flags | 8)
+}
+
+fn output_byte(node: &Output, words: &[u32; 16], start: usize, at: usize) -> u8
+    requires start % 64 == 0 && start <= at < start + 64
+    requires words == output_words(node, (start / 64) as% u64)
+    ensures result == xof_byte(node, at as int)
+    ensures result == block_byte(words, at as int)
+{
+    proof { assert at / 64 == start / 64; }
+    let j = at % 64;
+    (words[j / 4] >> (((j % 4) * 8) as u32)) as% u8
+}
+
+fn write_block(node: &Output, out: &mut [u8], start: usize, counter: usize) -> usize
+    requires start == 64 * counter && start < out.len()
+    ensures start < result <= out.len()
+    ensures result == out.len() || result == start + 64
+    ensures forall |j in 0..start| out[j] == old(out)[j]
+    ensures forall |j in start..result| out[j] == xof_byte(node, j)
+    ensures forall |k in 0..counter| output_matches(node, old(out), k) ==> output_matches(node, out, k)
+    ensures output_matches(node, out, counter as int)
+    ensures result <= 64 * (counter + 1)
+{
+    proof {
+        assert start % 64 == 0;
+        assert start / 64 == counter;
+    }
+    let words = output_block(&node, counter as% u64);
+    let mut at = start;
+    while at - start < 64 && at < out.len()
+        invariant start <= at <= out.len()
+        invariant at - start <= 64
+        invariant forall |j in 0..start| out[j] == old(out)[j]
+        invariant forall |j in start..at| out[j] == xof_byte(node, j)
+        invariant forall |j in start..at| out[j] == block_byte(words, j)
+        decreases out.len() - at
+    {
+        out[at] = output_byte(&node, &words, start, at);
+        at += 1;
+    }
+    proof {
+        assert forall |j in start..start + 64| j < out.len() ==> out[j] == block_byte(words, j);
+    }
+    at
 }
 
 pub fn finish_xof(state: &Stream, out: &mut [u8]) {
     let node = root(&state);
     let mut at: usize = 0;
+    let mut counter: usize = 0;
     while at < out.len()
+        invariant at <= out.len()
+        invariant at == out.len() || at == counter * 64
+        invariant at <= 64 * counter
+        invariant forall |j in 0..at| j < 64 ==> out[j] == xof_byte(node, j)
+        invariant forall |j in 0..at| 64 <= j < 128 ==> out[j] == xof_byte(node, j)
+        invariant forall |k in 0..counter| output_matches(node, out, k)
         decreases out.len() - at
     {
-        let w = compress(node.cv, node.block, (at / 64) as u64, node.length, node.flags | 8);
-        let mut i: usize = 0;
-        while i < 64 && at < out.len()
-            decreases 64 - i
-        {
-            out[at] = ((w[i / 4] >> (((i % 4) * 8) as u32)) & 255) as u8;
-            at += 1;
-            i += 1;
-        }
+        at = write_block(&node, &mut out, at, counter);
+        counter += 1;
     }
 }
 
 pub fn finish(state: &Stream) -> [u8; 32] {
+    let node = root(&state);
+    let w = output_block(&node, 0);
     let mut out = [0u8; 32];
-    finish_xof(&state, &mut out);
+    let mut i: usize = 0;
+    while i < 32
+        invariant i <= 32
+        invariant out == digest_bytes(w, i as int)
+        decreases 32 - i
+    {
+        out[i] = (w[i / 4] >> (((i % 4) * 8) as u32)) as% u8;
+        i += 1;
+    }
     out
 }
 
 pub fn start_derive(context: &[u8]) -> Stream {
-    let mut s = start_mode(iv(), 32);
+    let mut s = start_mode(IV, 32);
     let mut i: usize = 0;
     while i < context.len()
+        invariant s.chunk as int * 1024 + s.blocks as int * 64 + s.used as int == i as int
+        invariant s.used <= 64 && s.blocks <= 15 && s.depth <= 54
+        invariant s.depth == ones(s.chunk as int)
         decreases context.len() - i
     {
         let ok = push(&mut s, context[i]);
@@ -280,6 +403,11 @@ pub fn hash(data: &[u8], used: usize) -> Option<[u8; 32]> {
     let mut s = start();
     let mut i: usize = 0;
     while i < used
+        invariant i <= used
+        invariant i == 0 ==> s == EMPTY
+        invariant s.chunk as int * 1024 + s.blocks as int * 64 + s.used as int == i as int
+        invariant s.used <= 64 && s.blocks <= 15 && s.depth <= 54
+        invariant s.depth == ones(s.chunk as int)
         decreases used - i
     {
         let ok = push(&mut s, data[i]);
@@ -745,6 +873,9 @@ fn rust_derive_key_and_extended_output_for_empty_and_tree_inputs() {
         ]);
     let mut i: usize = 0;
     while i < 3073
+        invariant state.chunk as int * 1024 + state.blocks as int * 64 + state.used as int == i as int
+        invariant state.used <= 64 && state.blocks <= 15 && state.depth <= 54
+        invariant state.depth == ones(state.chunk as int)
         decreases 3073 - i
     {
         let ok = push(&mut state, (i % 251) as u8);
